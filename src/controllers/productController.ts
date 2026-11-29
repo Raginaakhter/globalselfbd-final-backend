@@ -303,7 +303,8 @@ const preorderFor = async (visibility: ProductVisibility) =>
 // Respond with the product as it is NOW (after syncPreOrderState may have changed it).
 const freshProductResponse = async (productId: mongoose.Types.ObjectId, req: Request) => {
   const visibility = getProductVisibility(req.permissions);
-  const fresh = await findProductOr404(productId);
+  // findProductOr404 validates string IDs only; an ObjectId instance would fail with "Invalid product ID".
+  const fresh = await findProductOr404(String(productId));
   return toProductResponse(asProductLike(fresh), visibility, await preorderFor(visibility));
 };
 
