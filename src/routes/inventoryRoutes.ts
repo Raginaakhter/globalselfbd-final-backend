@@ -16,6 +16,8 @@ import {
   profitReport,
   purchaseReport,
   valuationReport,
+  listExpiry,
+  bulkUpdateExpiry,
   listStockRequests,
   updateStockRequest,
   deleteStockRequest,
@@ -51,6 +53,10 @@ router.get("/reports/out-of-stock", requirePermission("inventory.view"), outOfSt
 router.get("/reports/profit", requirePermission("inventory.view"), profitReport);
 router.get("/reports/purchases", requirePermission("inventory.view"), purchaseReport);
 router.get("/reports/valuation", requirePermission("inventory.view"), valuationReport);
+
+// Expiry tracker (before /:productId)
+router.get("/expiry", requirePermission("inventory.view"), listExpiry);
+router.patch("/expiry", requirePermission("inventory.update"), bulkUpdateExpiry);
 
 // Movements
 router.get("/movements", requirePermission("inventory.view"), listMovements);

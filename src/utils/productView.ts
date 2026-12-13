@@ -3,6 +3,7 @@ import { AVAILABILITY, AVAILABILITY_STATUS, type Availability, type Availability
 import type { IProduct } from "../models/Product";
 import type { ICategory } from "../models/Category";
 import AppError from "./AppError";
+import { formatExpiryDate } from "./expiry";
 import { isPreOrderEligible, type PreorderConfig } from "./preorder";
 
 // `available` is what customers can buy right now: stock - reserved.
@@ -113,6 +114,7 @@ export const toProductResponse = (
     data.available = available;
     data.lowStockThreshold = p.lowStockThreshold ?? 0;
     data.sku = p.sku ?? "";
+    data.expiryDate = formatExpiryDate(p.expiryDate);
   }
   if (visibility.canSeeCost) data.productCost = p.productCost;
   if (visibility.canSeeInactive) {

@@ -20,6 +20,16 @@ import { assertObjectId, escapeRegex, getPagination, queryString } from "../util
 import { getAuthUser } from "../middleware/auth";
 import { getVisibleCategoryIds, getCategoryWithDescendants } from "../utils/categoryTree";
 import { preOrderSourceFilter } from "../utils/productView";
+import {
+  EXPIRING_SOON_DAYS,
+  addDays,
+  daysUntil,
+  expiryStatusOf,
+  formatExpiryDate,
+  monthRange,
+  parseExpiryDate,
+  todayBD,
+} from "../utils/expiry";
 
 type Body = Record<string, unknown>;
 
@@ -63,6 +73,7 @@ interface InventoryRow {
   customerSellPrice?: number;
   customerSpecialPrice?: number | null;
   lowStockThreshold?: number;
+  expiryDate?: Date | null;
   status?: string;
   isPreOrder?: boolean;
   preOrderSource?: string | null;
@@ -109,6 +120,7 @@ const toInventoryRow = (p: InventoryRow, cogs: number) => {
     isPreOrder: !!p.isPreOrder,
     preOrderSource: p.preOrderSource ?? null,
     preOrderMinDays: p.preOrderMinDays ?? 0,
+    expiryDate: formatExpiryDate(p.expiryDate),
     cogs,
     profit,
     margin,
@@ -441,7 +453,11 @@ export const updateProductInventory = async (req: Request, res: Response) => {
 
   const body = (req.body || {}) as Body;
   const touched: string[] = [];
-  const before = { lowStockThreshold: product.lowStockThreshold, sku: product.sku };
+  const before = {
+    lowStockThreshold: product.lowStockThreshold,
+    sku: product.sku,
+    expiryDate: formatExpiryDate(product.expiryDate),
+  };
 
   if (body.lowStockThreshold !== undefined) {
     const value = toInteger(body.lowStockThreshold, "lowStockThreshold", { min: 0 });
@@ -463,14 +479,24 @@ export const updateProductInventory = async (req: Request, res: Response) => {
       touched.push("sku");
     }
   }
+  const expiryDate = parseExpiryDate(body.expiryDate);
+  if (expiryDate !== undefined && formatExpiryDate(expiryDate) !== before.expiryDate) {
+    product.expiryDate = expiryDate;
+    touched.push("expiryDate");
+  }
 
   if (touched.length === 0) throw new AppError("Send a field to change", 400);
   await product.save();
 
   await logActivity(req, {
-    action: "INVENTORY_THRESHOLD_UPDATED",
+    action: touched.length === 1 && touched[0] === "expiryDate" ? "INVENTORY_EXPIRY_UPDATED" : "INVENTORY_THRESHOLD_UPDATED",
     oldValue: { productId: product._id, ...before },
-    newValue: { productId: product._id, lowStockThreshold: product.lowStockThreshold, sku: product.sku },
+    newValue: {
+      productId: product._id,
+      lowStockThreshold: product.lowStockThreshold,
+      sku: product.sku,
+      expiryDate: formatExpiryDate(product.expiryDate),
+    },
   });
 
   // If the new threshold means we're already low, fire a fresh alert.
@@ -796,6 +822,211 @@ export const listProductMovements = async (req: Request, res: Response) => {
 };
 
 // ---- Reports ---------------------------------------------------------------
+
+const EXPIRY_FILTERS = ["EXPIRED", "EXPIRING_SOON", "OK", "NO_DATE", "HAS_DATE"] as const;
+const EXPIRY_SORTS: Record<string, Record<string, 1 | -1>> = {
+  // Products without a date always go last.
+  expiryAsc: { _noDate: 1, expiryDate: 1, productTitle: 1 },
+  expiryDesc: { _noDate: 1, expiryDate: -1, productTitle: 1 },
+  titleAsc: { productTitle: 1 },
+};
+
+// A full YYYY-MM-DD for fromDate / toDate (a bare month would be ambiguous there).
+const parseDay = (value: string, label: string): Date => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) throw new AppError(`${label} must look like 2027-03-31`, 400);
+  return parseExpiryDate(value, label) as Date;
+};
+
+// @desc    Expiry tracker: every product with its expiry date (blank when not recorded),
+//          filterable by month, date range and status, with per-status and per-month counts.
+// @route   GET /api/admin/inventory/expiry
+// @access  inventory.view
+export const listExpiry = async (req: Request, res: Response) => {
+  const { page, limit, skip } = getPagination(req.query, 500);
+  const search = queryString(req.query.search);
+  const category = queryString(req.query.category);
+  const month = queryString(req.query.month);
+  const fromDate = queryString(req.query.fromDate);
+  const toDate = queryString(req.query.toDate);
+  const status = queryString(req.query.status);
+  const inStock = queryString(req.query.inStock);
+  const productStatus = queryString(req.query.productStatus);
+  const sort = queryString(req.query.sort) || "expiryAsc";
+  const daysParam = queryString(req.query.days);
+
+  const soonDays = daysParam ? toInteger(daysParam, "days", { min: 1 }) : EXPIRING_SOON_DAYS;
+  if (soonDays > 365) throw new AppError("days cannot exceed 365", 400);
+  if (!EXPIRY_SORTS[sort]) throw new AppError(`sort must be ${Object.keys(EXPIRY_SORTS).join(", ")}`, 400);
+  const today = todayBD();
+  const soonEnd = addDays(today, soonDays);
+
+  // Base filters narrow the product set; the status / month counts are computed over it.
+  const base: Record<string, unknown>[] = [];
+  if (search && search.trim()) {
+    const pattern = new RegExp(escapeRegex(search.trim()), "i");
+    base.push({ $or: [{ productTitle: pattern }, { slug: pattern }, { sku: pattern }] });
+  }
+  if (category) {
+    assertObjectId(category, "category ID");
+    base.push({ categoryId: { $in: await getCategoryWithDescendants(category) } });
+  }
+  if (inStock === "true") base.push({ stock: { $gt: 0 } });
+  else if (inStock && inStock !== "false") throw new AppError('inStock must be "true" or "false"', 400);
+  if (productStatus) {
+    if (productStatus !== "ACTIVE" && productStatus !== "INACTIVE") throw new AppError("productStatus must be ACTIVE or INACTIVE", 400);
+    base.push({ status: productStatus });
+  }
+
+  // List-only filters: which month / dates / status to show.
+  const listOnly: Record<string, unknown>[] = [];
+  if (month) {
+    const { start, end } = monthRange(month);
+    listOnly.push({ expiryDate: { $gte: start, $lt: end } });
+  }
+  if (fromDate || toDate) {
+    const range: { $gte?: Date; $lte?: Date } = {};
+    if (fromDate) range.$gte = parseDay(fromDate, "fromDate");
+    if (toDate) range.$lte = parseDay(toDate, "toDate");
+    if (range.$gte && range.$lte && range.$gte > range.$lte) throw new AppError("fromDate must be before toDate", 400);
+    listOnly.push({ expiryDate: range });
+  }
+  if (status) {
+    if (!(EXPIRY_FILTERS as readonly string[]).includes(status)) {
+      throw new AppError(`status must be ${EXPIRY_FILTERS.join(", ")}`, 400);
+    }
+    if (status === "EXPIRED") listOnly.push({ expiryDate: { $lt: today } });
+    else if (status === "EXPIRING_SOON") listOnly.push({ expiryDate: { $gte: today, $lte: soonEnd } });
+    else if (status === "OK") listOnly.push({ expiryDate: { $gt: soonEnd } });
+    else if (status === "NO_DATE") listOnly.push({ expiryDate: null });
+    else listOnly.push({ expiryDate: { $ne: null } });
+  }
+
+  const baseFilter = base.length ? { $and: base } : {};
+  const listFilter = base.length + listOnly.length ? { $and: [...base, ...listOnly] } : {};
+
+  const [rows, total, [counts], months] = await Promise.all([
+    Product.aggregate([
+      { $match: listFilter },
+      { $addFields: { _noDate: { $cond: [{ $ifNull: ["$expiryDate", false] }, 0, 1] } } },
+      { $sort: EXPIRY_SORTS[sort] },
+      { $skip: skip },
+      { $limit: limit },
+      {
+        $project: {
+          productTitle: 1, slug: 1, sku: 1, thumbnail: 1, categoryId: 1, stock: 1, reserved: 1,
+          status: 1, isPreOrder: 1, expiryDate: 1,
+        },
+      },
+    ]),
+    Product.countDocuments(listFilter),
+    Product.aggregate<{ total: number; expired: number; expiringSoon: number; ok: number; noDate: number }>([
+      { $match: baseFilter },
+      {
+        $group: {
+          _id: null,
+          total: { $sum: 1 },
+          noDate: { $sum: { $cond: [{ $ifNull: ["$expiryDate", false] }, 0, 1] } },
+          expired: { $sum: { $cond: [{ $and: [{ $ifNull: ["$expiryDate", false] }, { $lt: ["$expiryDate", today] }] }, 1, 0] } },
+          expiringSoon: {
+            $sum: { $cond: [{ $and: [{ $gte: ["$expiryDate", today] }, { $lte: ["$expiryDate", soonEnd] }] }, 1, 0] },
+          },
+          ok: { $sum: { $cond: [{ $gt: ["$expiryDate", soonEnd] }, 1, 0] } },
+        },
+      },
+    ]),
+    Product.aggregate<{ _id: string; count: number }>([
+      { $match: { $and: [...base, { expiryDate: { $ne: null } }] } },
+      { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$expiryDate", timezone: "UTC" } }, count: { $sum: 1 } } },
+      { $sort: { _id: 1 } },
+    ]),
+  ]);
+
+  await Product.populate(rows, { path: "categoryId", select: "name slug" });
+
+  res.status(200).json({
+    success: true,
+    message: "Expiry list fetched successfully",
+    data: {
+      items: rows.map((p) => ({
+        _id: p._id,
+        productTitle: p.productTitle,
+        slug: p.slug,
+        sku: p.sku || "",
+        thumbnail: p.thumbnail,
+        category: p.categoryId ? { _id: p.categoryId._id, name: p.categoryId.name, slug: p.categoryId.slug } : null,
+        stock: p.stock ?? 0,
+        available: Math.max(0, (p.stock ?? 0) - (p.reserved ?? 0)),
+        status: p.status,
+        isPreOrder: !!p.isPreOrder,
+        expiryDate: formatExpiryDate(p.expiryDate),
+        expiryStatus: expiryStatusOf(p.expiryDate, today, soonDays),
+        daysLeft: daysUntil(p.expiryDate, today),
+      })),
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+      summary: {
+        today: formatExpiryDate(today),
+        soonDays,
+        total: counts?.total ?? 0,
+        expired: counts?.expired ?? 0,
+        expiringSoon: counts?.expiringSoon ?? 0,
+        ok: counts?.ok ?? 0,
+        noDate: counts?.noDate ?? 0,
+      },
+      months: months.map((m) => ({ month: m._id, count: m.count })),
+    },
+  });
+};
+
+const BULK_EXPIRY_MAX = 1000;
+
+// @desc    Set or clear expiry dates for many products at once (e.g. from a spreadsheet).
+//          Body: { items: [{ productId, expiryDate: "2027-03-31" | "2027-03" | null }] }.
+//          All rows are validated first; nothing is saved if any row is wrong.
+// @route   PATCH /api/admin/inventory/expiry
+// @access  inventory.update
+export const bulkUpdateExpiry = async (req: Request, res: Response) => {
+  const items = (req.body as Body | undefined)?.items;
+  if (!Array.isArray(items) || items.length === 0) throw new AppError("items must be a non-empty array", 400);
+  if (items.length > BULK_EXPIRY_MAX) throw new AppError(`Send at most ${BULK_EXPIRY_MAX} items per request`, 400);
+
+  const wanted = new Map<string, Date | null>();
+  items.forEach((raw, i) => {
+    const row = (raw || {}) as Body;
+    const label = `items[${i}]`;
+    assertObjectId(row.productId, `${label}.productId`);
+    if (row.expiryDate === undefined) throw new AppError(`${label}.expiryDate is required (null clears it)`, 400);
+    if (wanted.has(row.productId)) throw new AppError(`${label}: product ${row.productId} is listed twice`, 400);
+    wanted.set(row.productId, parseExpiryDate(row.expiryDate, `${label}.expiryDate`) as Date | null);
+  });
+
+  const products = await Product.find({ _id: { $in: [...wanted.keys()] } }).select("_id productTitle expiryDate").lean();
+  if (products.length !== wanted.size) {
+    const found = new Set(products.map((p) => String(p._id)));
+    const missing = [...wanted.keys()].filter((id) => !found.has(id));
+    throw new AppError(`Product not found: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? "…" : ""}`, 404);
+  }
+
+  const changes = products
+    .map((p) => ({ product: p, from: formatExpiryDate(p.expiryDate), to: wanted.get(String(p._id)) ?? null }))
+    .filter((c) => c.from !== formatExpiryDate(c.to));
+
+  if (changes.length) {
+    await Product.bulkWrite(
+      changes.map((c) => ({ updateOne: { filter: { _id: c.product._id }, update: { $set: { expiryDate: c.to } } } }))
+    );
+    await logActivity(req, {
+      action: "INVENTORY_EXPIRY_UPDATED",
+      oldValue: { products: changes.map((c) => ({ productId: c.product._id, expiryDate: c.from })) },
+      newValue: { products: changes.map((c) => ({ productId: c.product._id, expiryDate: formatExpiryDate(c.to) })) },
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    message: `Expiry dates updated for ${changes.length} product(s)`,
+    data: { updated: changes.length, unchanged: products.length - changes.length },
+  });
+};
 
 // @desc    Low-stock report
 // @route   GET /api/admin/inventory/reports/low-stock

@@ -34,6 +34,9 @@ export interface IProduct {
   productCost: number;
   // Stock-keeping unit. Optional (auto-generated on create when blank). Unique.
   sku: string;
+  // Expiry date of the stock on hand, for the admin expiry tracker. A calendar date
+  // stored at 00:00 UTC (2027-03-31 → 2027-03-31T00:00:00Z). null = not recorded.
+  expiryDate: Date | null;
   customerSellPrice: number;
   customerSpecialPrice: number | null;
   isFabric: boolean;
@@ -140,6 +143,7 @@ const productSchema = new Schema<IProduct>(
       maxlength: 60,
       index: { unique: true, sparse: true, partialFilterExpression: { sku: { $type: "string", $ne: "" } } },
     },
+    expiryDate: { type: Date, default: null, index: true },
     customerSellPrice: {
       type: Number,
       required: [true, "Customer sell price is required"],
